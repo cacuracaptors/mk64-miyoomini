@@ -361,6 +361,14 @@ static int write_png565(const char *path, const uint16_t *px, int w, int h) {
     return ok;
 }
 
+/* (replay_miyoo.c) */
+void port_frame_png(const char *path) {
+    const uint16_t *px;
+    int w, h;
+    if (port_video_last_frame(&px, &w, &h))
+        write_png565(path, px, w, h);
+}
+
 static void write_romscreen(void) {
     const uint16_t *px;
     int w, h;

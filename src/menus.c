@@ -1071,6 +1071,13 @@ void splash_menu_act(struct Controller* controller, u16 controllerIdx) {
         switch (gDebugMenuSelection) {
             case DEBUG_MENU_DISABLED: {
                 isDebug = 0;
+#ifdef TARGET_MIYOO
+                {
+                    extern int port_opt_ceremony;
+                    if (port_opt_ceremony > 1)   /* (-cerimonia=N: without a button) */
+                        btnAndStick |= A_BUTTON;
+                }
+#endif
                 if ((gMenuDelayTimer >= 46) && (btnAndStick & (A_BUTTON | START_BUTTON))) {
                     func_8009E1C0();
                     func_800CA330(0x19);

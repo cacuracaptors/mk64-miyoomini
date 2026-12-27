@@ -222,6 +222,11 @@ static int even_frame;
 extern volatile uint64_t vblticker;   // 60Hz hardware vblank count (vblfunc, below)
 s16 gRun30hz = 1;
 
+#ifdef TARGET_MIYOO
+extern int port_replay_mode;
+extern unsigned port_replay_step(void);
+#endif
+
 void game_loop_one_iteration(void) {
     even_frame = !((frameno++) & 1);
     {
@@ -231,6 +236,15 @@ void game_loop_one_iteration(void) {
             last_30hz_vbl = vblticker;
         }
     }
+
+#ifdef TARGET_MIYOO
+    /* -gravar / -repetir (port/replay_miyoo.c): one 60 Hz step a frame, not the screen's clock */
+    if (port_replay_mode) {
+        const unsigned step = port_replay_step();
+        gVBlankTimer = step * V_BlANK_TIMER_ITER;
+        gRun30hz = step & 1;
+    }
+#endif
 
     gfx_start_frame();
 
@@ -1966,7 +1980,10 @@ void race_logic_loop(void) {
             // rate frames arrive (HW 2026-08-19). gPlayerCountSelection1 survives the switch.
 #ifdef TARGET_MIYOO
             /* -60fps (experimental): the DC's uncapped true-1P mode, one tick per vblank */
-            if (port_opt_60fps && gPlayerCountSelection1 == 1) {
+            if (port_replay_mode) {   /* (every run draws the same frames) */
+                force_30fps = 0;
+                gTickSpeed = 1;
+            } else if (port_opt_60fps && gPlayerCountSelection1 == 1) {
                 force_30fps = 0;
                 gTickSpeed = sNumVBlanks < 1 ? 1 : (sNumVBlanks > 4 ? 4 : sNumVBlanks);
             } else {
@@ -2616,6 +2633,9 @@ void vblfunc(uint32_t c, void *d) {
     /* Drive the game's vblank timing from the real 60Hz DC vblank.
        On N64 these advanced in handle_vblank() (the VI interrupt handler),
        which is dead on DC (#if 0 thread3_video), so they were stuck. */
+#ifdef TARGET_MIYOO
+    if (!port_replay_mode)
+#endif
     gVBlankTimer += V_BlANK_TIMER_ITER;
     sNumVBlanks++;
     genwait_wake_all((void *)&vblticker);

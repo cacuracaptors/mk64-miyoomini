@@ -105,6 +105,7 @@ static void hitch_check(double now) {
     if (last > 0) {
         const double work = dt - (port_pacing_ms - last_pacing) - fs.present;
         sWorkSum += work;
+        port_replay_frame(work, port_render_w, &fs);
         sWorkN++;
         if (work > sWorkMax)
             sWorkMax = work;

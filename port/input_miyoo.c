@@ -131,6 +131,16 @@ void port_input_poll(void) {
                     if (k >= 0)
                         held[k] = (down_any[code / 8] >> (code % 8)) & 1;
                 }
+                /* MENU too: its release lost would count as a long press (and leave the game);
+                   its press lost: the rest of it does nothing */
+                {
+                    const int esc = (down_any[KEY_ESC / 8] >> (KEY_ESC % 8)) & 1;
+                    if (esc && !menu_down)
+                        menu_mixed = 1;
+                    menu_down = esc;
+                    if (!esc)
+                        menu_skip_release = 0;
+                }
                 log_keys_down("eventos perdidos (SYN_DROPPED): teclas relidas");
                 continue;
             }
@@ -301,5 +311,9 @@ void update_controller(s32 index) {
     if (held[K_UP]) stick |= N64_DU;
     if (held[K_DOWN]) stick |= N64_DD;
 
+    {
+        extern void port_replay_pad(u16 *b, s16 *sx, s16 *sy, u16 *stick);
+        port_replay_pad(&b, &sx, &sy, &stick);   /* (-gravar, -repetir) */
+    }
     set_controller(c, b, sx, sy, stick);
 }

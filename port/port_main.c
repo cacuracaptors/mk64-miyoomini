@@ -12,8 +12,11 @@
  *            frame on core 1 while the game prepares the next, shown one frame later)
  *   -resdin  dynamic resolution: with -hires, frames drop to 576x432, 512x384 or 448x336
  *            while the drawing does not keep up with 60 fps (the 2D engine scales them)
+ *   -clock=N  the CPU stays at N MHz (1200 to 1500); without it, between the two as needed
  *   -cerimonia  (testing) after the title screen and the menus, the podium ceremony
- *            instead of the race (the upstream debug path)
+ *            instead of the race (the upstream debug path); -cerimonia=N goes there alone,
+ *            measures N frames and closes the game (port/replay_miyoo.c)
+ *   -gravar, -repetir...  (testing) a race recorded and played back: port/replay_miyoo.c
  *   -exato   texture mapping exactly as before: perspective every 16 pixels, on every
  *            surface (the default maps nearly flat-on surfaces linearly, every 32 at 640x480)
  */
@@ -44,7 +47,6 @@ int port_opt_resdin = 0;     /* -resdin: smaller frames while the drawing does n
 int port_opt_mute = 0;       /* -mudo: no sound */
 int port_opt_ceremony = 0;   /* -cerimonia: A on the title screen leads to the podium ceremony (testing) */
 int port_opt_exact = 0;      /* -exato: no drawing shortcuts that change the picture slightly */
-int port_opt_nohud = 0;      /* -semhud: (measurement) races without the HUD */
 int port_opt_hudcpu = 0;     /* -hudcpu: the 2D (HUD, menus) drawn by the cores, not by the 2D engine */
 static int opt_timer = 0;   /* -timer: old free-running 60 Hz clock, for comparison */
 
@@ -55,12 +57,14 @@ double port_now_ms(void) {
 }
 
 void port_quit(int code) {
+    port_replay_close();
     printf("fim: fechando (t=%.0f ms)\n", port_now_ms());
     /* everything that uses the 2D engine stops before it is given back: the flip thread,
        then core 1's frame; then the sound */
     port_video_stop();
     gfx_sw_quiesce();
     port_audio_shutdown();
+    port_clock_done();
     printf("fim: tela, desenho e som parados (t=%.0f ms)\n", port_now_ms());
     port_battery_release();
     port_state_release();
@@ -217,20 +221,26 @@ void port_init(int argc, char **argv) {
             port_opt_exact = 1;
         else if (!strcmp(argv[i], "-resdin"))
             port_opt_resdin = 1;
+        else if (!strncmp(argv[i], "-clock=", 7) && atoi(argv[i] + 7) >= 1200 && atoi(argv[i] + 7) <= 1500)
+            port_opt_clock = atoi(argv[i] + 7);
         else if (!strcmp(argv[i], "-mudo"))
             port_opt_mute = 1;
-        else if (!strcmp(argv[i], "-semhud"))
-            port_opt_nohud = 1;
         else if (!strcmp(argv[i], "-hudcpu"))
             port_opt_hudcpu = 1;
         else if (!strcmp(argv[i], "-cerimonia"))
             port_opt_ceremony = 1;
+        else if (!strncmp(argv[i], "-cerimonia=", 11) && atoi(argv[i] + 11) > 1)
+            port_opt_ceremony = atoi(argv[i] + 11);
+        else
+            port_replay_arg(argv[i]);
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
     mkdir("saves", 0777);
 
     port_video_init(hires);
     port_battery_init();
+    port_clock_init();
+    port_replay_init();   /* (before the save states: it turns them off) */
     port_state_init(argc > 0 ? argv[0] : "mk64");
     if (port_opt_perf)
         port_video_membench();
@@ -311,5 +321,14 @@ static void start_timer_clock(void) {
 /* between two frames: the save states, the Game Switcher, power-off, low battery, quitting
    (port/savestate_miyoo.c) */
 void port_poll_quit(void) {
+    /* the game's thread stays on core 0 (fewer slow frames), from after the other threads were
+       made (they would inherit it) */
+    static int frames;
+    if (frames < 60 && ++frames == 60) {
+        unsigned long mask = 1;
+        printf("jogo preso ao nucleo 0: %s\n", syscall(SYS_sched_setaffinity, 0, sizeof(mask), &mask) < 0 ? "FALHOU" : "ok");
+    }
+    if (port_replay_over())
+        port_quit(0);
     port_state_boundary();
 }

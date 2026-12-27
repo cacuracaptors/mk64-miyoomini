@@ -15,7 +15,8 @@ own ROM.
 - Native 640x480
 - 60 FPS + V-sync single-player races, with dynamic resolution: in the heaviest moments the picture drops for an
   instant to as low as 448x336 instead of the frame rate dropping
-- No overclock
+- Automatic CPU clock: 1200 MHz in the menus, up to 1500 MHz in the races only while it is needed to keep the picture
+  sharp and smooth. The clock goes back to what it was when the game closes
 - A software renderer made for the Miyoo Mini Plus:
   - perspective-correct textures and a proper depth buffer
   - rendering pipelined over both CPU cores
@@ -87,20 +88,41 @@ You can edit its `Arguments` line:
 | `-filtroleve` | Texture filter on the road and other 3D surfaces, worked out in advance (looks like the N64's filter, costs about half as much) |
 | `-filtro` | The N64's texture filter itself, computed as it draws (slower) |
 | `-hudcpu` | The HUD and the menus' 2D drawn by the CPU cores only (without it, their large pictures are drawn by the chip's 2D engine at 640x480, smoothed) |
+| `-clock=N` | Keeps the CPU at N MHz, from 1200 to 1500 (without it, the clock is automatic). `-clock=1200`: no overclock |
 | `-mudo` | No sound |
 | `-perf` | Timing lines in `log.txt` every 2 seconds |
 
 ## Known issues
 
-- The game is showing several rendering glitches on [RedOnion/OnionPlus](https://github.com/Amiga500/Onion).
-- Occasionally, the second screen showing your competitors after the race finishes briefly flashes with random rendering artifacts. Under investigation.
+- Very rarely, the second screen showing your competitors after the race finishes briefly flashed with random
+  rendering artifacts. v1.2.0 fixes a likely cause; please report it if you still see it.
 - An OnionOS screenshot (Menu+Power) pauses the game for about a second while it is saved.
-- The Game Switcher's picture of a saved state leaves out the 2D pieces drawn by the 2D engine (the minimap, the
-  menus' large pictures).
 - The game's log is in `log.txt`, in `Roms/PORTS/Games/MarioKart64/` - please attach it to your reports.
 
 ## Changelog
 
+- **v1.2.0** - Much smoother and sharper races. D.K.'s Jungle Parkway, the heaviest track, used to miss well over 150
+  screen refreshes in a recorded 83-second race; it now misses about 14 at the usual 1200 MHz, and none with the new
+  automatic clock. How:
+  - automatic CPU clock: a race starts at 1500 MHz and comes down in steps of 100 MHz, as low as 1200, while every frame
+    still fits with room to spare; the menus stay at 1200. The resolution now only drops with the clock at its top.
+    `-clock=1200` turns it off
+  - the race's HUD is kept ready in a few panels, remade only where something changes
+  - the two CPU cores draw taller blocks of the picture each, and the game stays on its own core
+  - the finished picture reaches the screen faster (mirrored by the 2D engine instead of rotated: 2.4 ms, was 4)
+  - the texture filter of trees, fences and bridges is worked out in advance too, and left out where they are too far
+    away for it to be seen; it is prepared before the start instead of during it
+  - perspective is worked out less often where the surface is nearly flat to the camera
+  - the waterfall and the karts' pictures take less time to load
+  - Fixed: the fade when Lakitu rescues you ran too fast and skipped its black screen
+  - Fixed: pieces of the last menu could be drawn again over a scene without any 2D on it
+  - Fixed: right after a race, the game could ask for a kart picture that wasn't ready yet, which could close the game
+    or spoil the picture for a moment
+  - Fixed: the Menu key did nothing while a game button (such as accelerate) was already held
+  - Fixed: a possible freeze when closing the game or going to the Game Switcher
+  - The Game Switcher's picture of a saved state now includes the HUD
+  - The game can be built on macOS and inside the toolchain's container
+  - Thanks to [whawker](https://github.com/whawker) for the Menu key, closing and build fixes (PR #1)
 - **v1.1.7** - Mini V4 and Mini Flip: no more brief glitch when the game is resumed from the Game Switcher (the
   screen is cleared before it is switched to 640x480). The 2D engine's memory is given back when the game closes,
   and `log.txt` tells how much of it was free at the start.
@@ -172,7 +194,7 @@ afterwards prints a harmless CMake error about Torch's cache directory: `make -C
 
 ```bash
 sh port/build_miyoo.sh          # the game, with its data, in ~/fallout-miyoo/mk64-pacote (for testing)
-sh port/release_miyoo.sh 1.0.0  # the release zip, without any game data
+sh port/release_miyoo.sh 1.2.0  # the release zip, without any game data
 ```
 
 The toolchain can also be used straight from a container (for instance OnionOS's
@@ -196,6 +218,9 @@ only where each piece comes from in the ROM, plus the few bytes the port itself 
 - **`port/audio_miyoo.c`**, **`port/mixer_miyoo.c`**, **`src/audio/synthesis.c`** - sound: the N64 software
   synthesis path (the Dreamcast mixed on its AICA chip) with the audio microcode commands in C, output
   through MI_AO
+- **`port/clock_miyoo.c`** - the automatic CPU clock
+- **`port/hud_panel_miyoo.c`** - the race's HUD joined into panels kept from frame to frame
+- **`port/replay_miyoo.c`** - testing: a race recorded and played back frame by frame, with timings
 - **`port/input_miyoo.c`** - the Miyoo Mini Plus buttons
 - **`port/saves_miyoo.c`** - the EEPROM and the Controller Pak (ghosts) as files in `saves/`
 - **`port/setup_miyoo.c`**, **`port/romkit/`** - the first-run setup that rebuilds the game data from the
@@ -217,6 +242,7 @@ only where each piece comes from in the ROM, plus the few bytes the port itself 
 - Setup screen text in DejaVu Sans Mono - https://dejavu-fonts.github.io
 - Original Mario Kart 64 (1996) by Nintendo
 - Miyoo Mini Plus port by [cacuracaptors](https://github.com/cacuracaptors)
+- Menu key, clean exit and macOS/container build fixes by [whawker](https://github.com/whawker)
 
 ## License
 

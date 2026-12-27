@@ -35,6 +35,7 @@
 #include "macros.h"
 #include "gfx/gl_fast_vert.h"
 #include "port_miyoo.h"
+#include "hud_panel.h"
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #else
@@ -84,6 +85,7 @@ struct SwTex {
     uint8_t mpfwrap, mpfs;
     uint8_t pfnever;       /* changes too often to be worth it */
     uint16_t ups;          /* uploads into this texture */
+    uint32_t upf;          /* the frame of the last one */
     uint32_t gen;          /* which upload this is (a new number at each): the 2D engine's copies go by it */
 };
 static uint32_t sTexGen;
@@ -93,10 +95,10 @@ static struct SwTex sTex[TEX_MAX];
 /* called after the texels change */
 #define GFX_SW_TEX_OPAQUE 1
 static void tex_update_opaque(struct SwTex *t) {
-    uint32_t n = (uint32_t) t->w * t->h, a = 0xFF000000u;
-    for (uint32_t i = 0; i < n; i++)
-        a &= t->px[i];
-    t->opaque = a == 0xFF000000u;
+    uint32_t n = (uint32_t) t->w * t->h, i = 0;
+    while (i < n && t->px[i] >= 0xFF000000u)
+        i++;
+    t->opaque = i == n;
     /* the visible part of each row: translucent and punch-through spans that only cover
        invisible texels at their ends skip them (alpha 0 blends to the old pixel, alpha
        <= 0xC0 fails the punch-through test) */
@@ -113,19 +115,21 @@ static void tex_update_opaque(struct SwTex *t) {
     for (int y = 0; y < t->h; y++) {
         const uint32_t *row = t->px + (size_t) y * t->w;
         int16_t *e = t->ext + 4 * y;
-        e[0] = e[2] = (int16_t) t->w;
-        e[1] = e[3] = -1;
-        for (int x = 0; x < t->w; x++) {
-            const uint32_t al = row[x] >> 24;
-            if (al) {
-                if (e[0] > x) e[0] = (int16_t) x;
-                e[1] = (int16_t) x;
-            }
-            if (al > 0xC0) {
-                if (e[2] > x) e[2] = (int16_t) x;
-                e[3] = (int16_t) x;
-            }
-        }
+        /* (from both ends inwards: the karts' pictures change every other frame) */
+        int x = 0;
+        while (x < t->w && row[x] < 0x01000000u)
+            x++;
+        e[0] = (int16_t) x;
+        while (x < t->w && row[x] < 0xC1000000u)
+            x++;
+        e[2] = (int16_t) x;
+        x = t->w - 1;
+        while (x >= 0 && row[x] < 0x01000000u)
+            x--;
+        e[1] = (int16_t) x;
+        while (x >= 0 && row[x] < 0xC1000000u)
+            x--;
+        e[3] = (int16_t) x;
         if (e[0] > 0 || e[1] < t->w - 1 || e[2] > 0 || e[3] < t->w - 1)
             t->margin = 1;
     }
@@ -365,16 +369,26 @@ void gfx_sw_frame_stats(SwFrameStats *out) {
 static volatile int sMainStage, sWorkerStage;
 static volatile unsigned sFramesDone;
 
+/* counters of the span loop, only in a build with -DGFX_SW_STATS: they ran for every 16 pixels,
+   and both cores wrote to the same cache line */
+#ifdef GFX_SW_STATS
 static uint32_t stEarlyZ[2];   /* -perf: pixels whose texels the early depth test spared (per core) */
 static uint32_t stFiltPx[2][3];   /* -perf: filtered pixels (per core): exact up close, worked out in advance, exact everywhere */
+#define SPAN_COUNT(what, n) ((what) += (uint32_t) (n))
+#else
+#define SPAN_COUNT(what, n) ((void) 0)
+#endif
 static int sSolidSorted;       /* the last frame's opaque and punch-through lists were drawn nearest first */
-static uint32_t stGeItems, stGeCpuTris, stGeWhy[8];
+static uint32_t stGeItems, stGeCpuTris, stGeWhy[8], stGePanels;
 #define GE_MIN_AREA 2048
 #define GE_BUDGET_US 5000
 void gfx_sw_perf_report(int frames, double ms) {
     (void) ms;
     if (frames <= 0)
         return;
+    if (stGePanels)
+        fprintf(stderr, "perf paineis: %.1f por quadro\n", (double) stGePanels / frames);
+    stGePanels = 0;
     if (stGeItems || stGeCpuTris)
         fprintf(stderr, "perf 2d: %.1f pecas/quadro pelo MI_GFX, %.1f triangulos 2D pelos nucleos (nao retangulo %.1f, "
                         "cor/mistura %.1f, textura %.1f, debaixo de outro %.1f, atras da cena %.1f, sem memoria %.1f, pequeno %.1f, fora do tempo %.1f)\n",
@@ -382,6 +396,7 @@ void gfx_sw_perf_report(int frames, double ms) {
                 (double) stGeWhy[1] / frames, (double) stGeWhy[2] / frames, (double) stGeWhy[3] / frames,
                 (double) stGeWhy[4] / frames, (double) stGeWhy[5] / frames, (double) stGeWhy[6] / frames, (double) stGeWhy[7] / frames);
     stGeItems = stGeCpuTris = 0;
+#ifdef GFX_SW_STATS
     fprintf(stderr, "perf profundidade: %u pixels/quadro sem ler a textura (escondidos antes)%s\n",
             (stEarlyZ[0] + stEarlyZ[1]) / frames, sSolidSorted ? "" : " | sem ordem do mais perto");
     stEarlyZ[0] = stEarlyZ[1] = 0;
@@ -390,6 +405,7 @@ void gfx_sw_perf_report(int frames, double ms) {
                 (stFiltPx[0][0] + stFiltPx[1][0]) / frames, (stFiltPx[0][1] + stFiltPx[1][1]) / frames,
                 (stFiltPx[0][2] + stFiltPx[1][2]) / frames);
     memset(stFiltPx, 0, sizeof stFiltPx);
+#endif
     memset(stGeWhy, 0, sizeof stGeWhy);
     fprintf(stderr, "perf gfx: tris %u (op %u pt %u tr %u)  pixels %u  tex uploads %u  per frame | walk %.2f  raster %.2f (core0 %.2f core1 %.2f) ms/frame  %dx%d\n",
             stTris / frames, stOpTris / frames, stPtTris / frames, stTrTris / frames, stPixels / frames,
@@ -886,11 +902,15 @@ static const SpanFn sSpanFns[3][2][3] = { SPAN_REF(0), SPAN_REF(1), SPAN_REF(2) 
 /* ------------------------------------------------------------------------- */
 
 /* 1 / n for a run of n pixels (the same value a division gives, without the division) */
-static const float kInvLen[33] = {
+static const float kInvLen[65] = {
     0.0f, 1.0f / 1, 1.0f / 2, 1.0f / 3, 1.0f / 4, 1.0f / 5, 1.0f / 6, 1.0f / 7, 1.0f / 8, 1.0f / 9, 1.0f / 10,
     1.0f / 11, 1.0f / 12, 1.0f / 13, 1.0f / 14, 1.0f / 15, 1.0f / 16, 1.0f / 17, 1.0f / 18, 1.0f / 19, 1.0f / 20,
     1.0f / 21, 1.0f / 22, 1.0f / 23, 1.0f / 24, 1.0f / 25, 1.0f / 26, 1.0f / 27, 1.0f / 28, 1.0f / 29, 1.0f / 30,
     1.0f / 31, 1.0f / 32,
+    1.0f / 33, 1.0f / 34, 1.0f / 35, 1.0f / 36, 1.0f / 37, 1.0f / 38, 1.0f / 39, 1.0f / 40, 1.0f / 41, 1.0f /
+    42, 1.0f / 43, 1.0f / 44, 1.0f / 45, 1.0f / 46, 1.0f / 47, 1.0f / 48, 1.0f / 49, 1.0f / 50, 1.0f / 51,
+    1.0f / 52, 1.0f / 53, 1.0f / 54, 1.0f / 55, 1.0f / 56, 1.0f / 57, 1.0f / 58, 1.0f / 59, 1.0f / 60, 1.0f /
+    61, 1.0f / 62, 1.0f / 63, 1.0f / 64,
 };
 
 /* extra "texenv" of the NEON spans: MODULATE by a black flat colour plus a flat offset
@@ -1499,10 +1519,10 @@ static inline __attribute__((always_inline)) void nv_lerp8(uint32_t *out, const 
 }
 
 /* -filtro in the span: the opaque list, and the translucent list's modulated textures (the
-   ice of Sherbet Land, see raster_tri); the other translucent spans do not get the code */
+   ice of Sherbet Land, see raster_tri) and the cutouts */
 #define FILT_SPAN(OUT, TEX) ((OUT) == KIND_OP || (OUT) == KIND_PT || (OUT) == KIND_TR)
 /* (outside the races any list can be filtered: see sMenuFilter; in a race c->filt is only set
-   for the lists above, so the races draw exactly as before) */
+   for the surfaces above) */
 static inline __attribute__((always_inline)) uint32_t nv_span(const TriCtx *c, int py, int xs, int xe, const float *a,
                                                                const float *ddx, const int OUT, const int TEX, const int COL) {
     const int W = port_render_w;
@@ -1578,7 +1598,15 @@ static inline __attribute__((always_inline)) uint32_t nv_span(const TriCtx *c, i
     float pu0 = 0, pv0 = 0, pz = -1.0f;
     /* the exact perspective every 16 pixels, or (at 640x480, unless -exato) every 32 like
        Quake at 320x200: linear in between */
-    const int PSTEP = W >= 640 && !port_opt_exact ? 32 : 16;
+    int PSTEP = W >= 640 && !port_opt_exact ? 32 : 16;
+    if (persp && n0 > 16 && !port_opt_exact) {
+        /* a depth that hardly changes along the row (the ground, a wall seen from the front):
+           a straight line over L pixels is at most L * L * |dz| / (4 z) pixels off, here one
+           pixel over 32 and half a pixel over 64 */
+        const float ze = zf + dz * (float) n0, zm = ze < zf ? ze : zf, ad = fabsf(dz) * 256.0f;
+        if (ad <= zm)
+            PSTEP = ad * 8.0f <= zm ? 64 : 32;
+    }
     int prun_end = xs;
     for (int px = px0; px < xe; px += 16) {
         const int len = xe - px < 16 ? xe - px : 16;
@@ -1648,7 +1676,7 @@ static inline __attribute__((always_inline)) uint32_t nv_span(const TriCtx *c, i
                     if (zmx < zmn) {
                         U = (int32_t) ((uint32_t) U + (uint32_t) dU * (uint32_t) len);
                         V = (int32_t) ((uint32_t) V + (uint32_t) dV * (uint32_t) len);
-                        stEarlyZ[sBandVal & 1] += (uint32_t) len;
+                        SPAN_COUNT(stEarlyZ[sBandVal & 1], len);
                         goto next_run;
                     }
                 }
@@ -1660,7 +1688,7 @@ static inline __attribute__((always_inline)) uint32_t nv_span(const TriCtx *c, i
                    and the pixels between are blended from those (the filter worked out in
                    advance would show its cells as bands here) */
                 uint32_t smp[16] __attribute__((aligned(16)));
-                stFiltPx[sBandVal & 1][0] += (uint32_t) len;
+                SPAN_COUNT(stFiltPx[sBandVal & 1][0], len);
                 nv_fetch3(smp, 5, U, (int32_t) ((uint32_t) dU * 4), V, (int32_t) ((uint32_t) dV * 4), c);
                 nv_lerp8(tex, &smp[0], &smp[1], &smp[2]);
                 nv_lerp8(tex + 8, &smp[2], &smp[3], &smp[4]);
@@ -1673,7 +1701,7 @@ static inline __attribute__((always_inline)) uint32_t nv_span(const TriCtx *c, i
                 /* which of the two: the finer one only where a texel covers 4 pixels or more
                    (-filtroleve: the coarser one is a quarter of the size, so more of it stays
                    in the cache; see port_opt_pf_level) */
-                stFiltPx[sBandVal & 1][1] += (uint32_t) len;
+                SPAN_COUNT(stFiltPx[sBandVal & 1][1], len);
                 const int coarse = dU <= -c->pfc || dU >= c->pfc || dV <= -c->pfc || dV >= c->pfc;
                 const int ps = c->pfs - coarse;
                 const uint32_t *pfx = coarse ? c->pf1 : c->pf;
@@ -1700,7 +1728,7 @@ static inline __attribute__((always_inline)) uint32_t nv_span(const TriCtx *c, i
                 U = (int32_t) ((uint32_t) U + (uint32_t) dU * (uint32_t) len);
                 V = (int32_t) ((uint32_t) V + (uint32_t) dV * (uint32_t) len);
             } else if (FILT_SPAN(OUT, TEX) && c->filt && dU > -c->flim && dU < c->flim && dV > -c->flim && dV < c->flim) {
-                stFiltPx[sBandVal & 1][2] += (uint32_t) len;
+                SPAN_COUNT(stFiltPx[sBandVal & 1][2], len);
                 nv_fetch3(tex, len, U, dU, V, dV, c);
                 U = (int32_t) ((uint32_t) U + (uint32_t) dU * (uint32_t) len);
                 V = (int32_t) ((uint32_t) V + (uint32_t) dV * (uint32_t) len);
@@ -1790,15 +1818,19 @@ static __thread int sBandMask, sBandVal;
 static uint8_t sBandOwner[MAX_BANDS];
 static float sCore0Share = 0.5f;
 static void build_band_owners(void) {
-    float acc = 0.5f;
-    for (int b = 0; b < MAX_BANDS; b++) {
-        acc += sCore0Share;
-        if (acc >= 1.0f) {
-            acc -= 1.0f;
-            sBandOwner[b] = 0;
-        } else {
-            sBandOwner[b] = 1;
-        }
+    /* in every 8 bands (64 rows) the first ones are core 0's and the rest core 1's, so each
+       core draws taller blocks and a texture tends to be read by one core only. The cut
+       moves by one band, so the cores still finish together. (Measured on a recorded race
+       at D.K.'s Jungle Parkway against bands taken in turns: 3% fewer frames over 16.7 ms) */
+    enum { BLOCK = 8 };
+    float want = 0;
+    int given = 0;
+    for (int b0 = 0; b0 < MAX_BANDS; b0 += BLOCK) {
+        want += sCore0Share * (float) BLOCK;
+        const int k = (int) (want + 0.5f) - given;
+        given += k;
+        for (int b = b0; b < b0 + BLOCK && b < MAX_BANDS; b++)
+            sBandOwner[b] = b - b0 >= k;
     }
 }
 #define BAND_SKIP(py) (sBandMask && sBandOwner[(py) >> 3] != sBandVal)
@@ -1906,10 +1938,6 @@ static void raster_tri(const dc_fast_t *v0, const dc_fast_t *v1, const dc_fast_t
         at[i][A_F] = (float) (o >> 24);
     }
 
-    /* -semhud (measurement): in a race, the 2D drawing (the HUD: flat at the 2D depths, 1.0 and
-       up, see screen_2d_z) is left out, to see what drawing it costs */
-    if (port_opt_nohud && gGamestate == 4 && at[0][A_Z] >= 1.0f && at[0][A_Z] == at[1][A_Z] && at[0][A_Z] == at[2][A_Z])
-        return;
     float area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
     if (!(fabsf(area) > 1e-6f))
         return;
@@ -1999,15 +2027,17 @@ static void raster_tri(const dc_fast_t *v0, const dc_fast_t *v1, const dc_fast_t
             tpf = tx->mpf; tpfwrap = tx->mpfwrap; tpfs = tx->mpfs;
         }
     }
-    /* -filtro: 3D opaque surfaces in perspective (the track: karts, trees and items are
-       sprites in the other lists, the HUD has no perspective) */
+    /* -filtro: 3D surfaces in perspective that write depth: the opaque ones and the
+       modulated ones of the other lists (cutouts, karts, ice); the HUD has no perspective */
     const int wraps_ok = (c.uwrap == WR_REPEAT2 || c.uwrap == WR_CLAMP) && (c.vwrap == WR_REPEAT2 || c.vwrap == WR_CLAMP);
     c.filt = port_opt_filter && (kind == KIND_OP || tr_ground(st)) && persp_geo && wraps_ok;
     if ((sMenuFilter || tlHudFilt) && textured && c.uwrap != WR_MIRROR2 && c.uwrap != WR_MIRRORN && c.vwrap != WR_MIRROR2 &&
         c.vwrap != WR_MIRRORN)
         c.filt = 1;   /* (a repeat of any size is read as a clamp by the filter: the menus' pictures
                          stay inside their texture; mirrored ones keep the plain sampling) */
-    c.flim = 65536;
+    /* the races' far cutouts (trees, fences: a texel covers less than 2 pixels) go without the
+       filter: hardly any difference to see, 14% fewer slow frames at D.K.'s Jungle Parkway */
+    c.flim = kind == KIND_PT && !sMenuFilter && !tlHudFilt ? 32768 : 65536;
     c.pfmin = 0;
     c.pfc = port_opt_pf_level == 2 ? 0 : (port_opt_pf_level == 1 ? 16384 : 0x7FFFFFFF);
     c.pf = c.filt && !port_opt_exact && tpf && tpfwrap == (st->clampu | (st->clampv << 1)) ? tpf : NULL;
@@ -2399,10 +2429,12 @@ float gfx_pvr_get_v_scale(void) {
     return 1.0f;
 }
 
+static void pf_rush(void);
 void gfx_pvr_clear_all_textures(void) {
     for (uint32_t i = 0; i < TEX_MAX; i++) {
         tex_free(&sTex[i]);
     }
+    pf_rush();
     sTexCount = 0;
     sBound[0] = sBound[1] = 0;
     sCurBound = 0;
@@ -2501,10 +2533,22 @@ static uint32_t crc32_texels(const uint32_t *p, uint32_t n) {
     return ~c;
 }
 
+static uint32_t sFallSrc[32 * 32], sFallPx[128 * 128];   /* the waterfall's texels, and them filtered */
+static int sFallReady;
 static void tex_fake_filter(struct SwTex *t) {
     static const uint32_t kFilterCrc[] = { 0x0558cb6du };   /* the waterfall */
     if (port_opt_exact || t->w != 32 || t->h != 32)
         return;
+    if (sFallReady && !memcmp(t->px, sFallSrc, sizeof sFallSrc)) {
+        uint32_t *p = realloc(t->px, sizeof sFallPx);
+        if (!p)
+            return;
+        memcpy(p, sFallPx, sizeof sFallPx);
+        t->px = p;
+        t->alloc = 128 * 128;
+        t->w = t->h = 128;
+        return;
+    }
     const uint32_t crc = crc32_texels(t->px, 32 * 32);
     int hit = 0;
     for (unsigned i = 0; i < sizeof kFilterCrc / sizeof kFilterCrc[0]; i++)
@@ -2544,6 +2588,9 @@ static void tex_fake_filter(struct SwTex *t) {
             o[y * D + x] = (a > 255 ? 255 : a) << 24 | (r > 255 ? 255 : r) << 16 | (g > 255 ? 255 : g) << 8 | (b > 255 ? 255 : b);
         }
     }
+    memcpy(sFallSrc, t->px, sizeof sFallSrc);   /* (it took 4 to 11 ms, at every frame that uploads it again) */
+    memcpy(sFallPx, o, sizeof sFallPx);
+    sFallReady = 1;
     free(t->px);
     t->px = o;
     t->alloc = D * D;
@@ -2568,9 +2615,11 @@ static void sw_upload_texture_now(const uint8_t *buf16, int width, int height, u
        change, e.g. the road of Mario and Royal Raceway every frame): nothing to do, and the
        filter worked out in advance stays (it used to be thrown away, and after 3 uploads
        never made again, so those roads were never filtered) */
-    if (t->px && t->w == width && t->h == height) {
-        static uint32_t *scratch;
-        static uint32_t scratchN;
+    static uint32_t *scratch;
+    static uint32_t scratchN;
+    const int fall = sFallReady && t->px && t->w == 128 && t->h == 128 && width == 32 && height == 32;
+    int converted = 0;
+    if (t->px && ((t->w == width && t->h == height) || fall)) {
         const uint32_t n = (uint32_t) width * (uint32_t) height;
         if (scratchN < n) {
             uint32_t *p = realloc(scratch, (size_t) n * 4);
@@ -2581,13 +2630,16 @@ static void sw_upload_texture_now(const uint8_t *buf16, int width, int height, u
         }
         if (scratchN >= n) {
             convert_texels(scratch, (const uint16_t *) buf16, n, type & (3u << 27));
-            if (!memcmp(scratch, t->px, (size_t) n * 4))
+            if (fall ? !memcmp(scratch, sFallSrc, sizeof sFallSrc) && !memcmp(t->px, sFallPx, sizeof sFallPx)
+                     : !memcmp(scratch, t->px, (size_t) n * 4))
                 return;
+            converted = 1;
         }
     }
     pf_job_cancel((uint32_t) (t - sTex));   /* (a filter being worked out for the old texels) */
     tex_detach(t);   /* (-paralelo: the frame being drawn keeps the old texels) */
     t->gen = ++sTexGen;
+    t->upf = sFrameNo;
     free(t->pf);     /* (the filter worked out in advance belongs to the old texels) */
     t->pf = NULL;
     free(t->mpx);    /* (and so do the mirrored copy and its filter) */
@@ -2602,7 +2654,14 @@ static void sw_upload_texture_now(const uint8_t *buf16, int width, int height, u
             printf("filtro: textura %dx%d muda a cada pouco, sem o filtro pronto\n", width, height);
     }
     uint32_t n = (uint32_t) width * (uint32_t) height;
-    if (!t->px || t->alloc < n) {
+    if (converted) {   /* (the comparison above already has them: the buffers change places) */
+        uint32_t *old = t->px;
+        const uint32_t oldN = old ? t->alloc : 0;
+        t->px = scratch;
+        t->alloc = scratchN;
+        scratch = old;
+        scratchN = oldN;
+    } else if (!t->px || t->alloc < n) {
         uint32_t *p = realloc(t->px, n * 4);
         if (!p) {
             printf("SW: texture alloc failed %dx%d\n", width, height);
@@ -2611,7 +2670,8 @@ static void sw_upload_texture_now(const uint8_t *buf16, int width, int height, u
         t->px = p;
         t->alloc = n;
     }
-    convert_texels(t->px, (const uint16_t *) buf16, n, type & (3u << 27));
+    if (!converted)
+        convert_texels(t->px, (const uint16_t *) buf16, n, type & (3u << 27));
     t->w = (uint16_t) width;
     t->h = (uint16_t) height;
     tex_fake_filter(t);
@@ -2634,7 +2694,19 @@ static void convert_texels(uint32_t *d, const uint16_t *s, uint32_t n, uint32_t 
             d[i] = 0xFF000000u | ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
         }
     } else { /* ARGB1555 */
-        for (uint32_t i = 0; i < n; i++) {
+        uint32_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            const uint16x8_t c = vld1q_u16(s + i);
+            const uint8x8_t r = vshrn_n_u16(vshlq_n_u16(c, 1), 8), gr = vshrn_n_u16(vshlq_n_u16(c, 6), 8),
+                            b = vmovn_u16(vshlq_n_u16(c, 3));
+            uint8x8x4_t o;   /* (each: the 5 bits on top, their 3 highest again below) */
+            o.val[0] = vsri_n_u8(b, b, 5);
+            o.val[1] = vsri_n_u8(gr, gr, 5);
+            o.val[2] = vsri_n_u8(r, r, 5);
+            o.val[3] = vmovn_u16(vreinterpretq_u16_s16(vshrq_n_s16(vreinterpretq_s16_u16(c), 15)));
+            vst4_u8((uint8_t *) (d + i), o);
+        }
+        for (; i < n; i++) {
             uint32_t c = s[i];
             uint32_t r = (c >> 10) & 31, g = (c >> 5) & 31, b = c & 31;
             d[i] = ((c & 0x8000) ? 0xFF000000u : 0) | ((r << 3 | r >> 2) << 16) | ((g << 3 | g >> 2) << 8) |
@@ -2844,6 +2916,9 @@ static void fill_pf(uint32_t *pf, const uint32_t *px, int tw, int th, int wrap, 
    took about 11 ms, all at once: D.K.'s Jungle Parkway stuttered when new textures came
    into view). Until a texture's is complete it is drawn as before. */
 #define PF_BUDGET_MS 1.5
+#define PF_SETTLE 4          /* frames without a change before a texture's filter is begun */
+#define PF_RUSH_FRAMES 12
+static int sPfRush;
 static struct {
     int active, axes, wrap, shift, w, h, row, rows0, rows;
     uint32_t tex;
@@ -2960,11 +3035,19 @@ static void mirror_bake_now(void) {
     }
 }
 
+static void pf_rush(void) {
+    sPfRush = PF_RUSH_FRAMES;
+}
+
 static void prefilter_prepare(void) {
     if (!port_opt_filter || port_opt_exact)
         return;
     mirror_bake_now();
-    const double t0 = port_now_ms(), until = t0 + PF_BUDGET_MS;
+    /* a race's first frames, right after its loading: most of what the grid shows is made there,
+       not 1.5 ms at a time during the start, the frames with the 8 karts together */
+    const int rush = sPfRush > 0 && gGamestate == 4;
+    sPfRush -= rush;
+    const double t0 = port_now_ms(), until = t0 + (rush ? 40.0 : PF_BUDGET_MS);
     int built = 0;
     for (;;) {
         if (!sPfJob.active) {
@@ -2978,13 +3061,20 @@ static void prefilter_prepare(void) {
                     const int axes = (st->mirru && !st->clampu) | ((st->mirrv && !st->clampv) << 1);
                     if (!st->tex || !b->batch[i].count)
                         continue;
-                    if (k == 2 || (k == 1 && !tr_ground(st)))
+                    /* (the cutouts too -- D.K.'s Jungle Parkway's trees and bridge: they had the
+                       exact filter at any distance; this way 26% fewer slow frames there) */
+                    if (k && !tr_ground(st))
                         continue;
                     struct SwTex *t = &sTex[st->tex];
                     if (!t->px || (axes ? t->mpx != NULL : t->pf != NULL) || t->pfnever || t->w > 64 || t->h > 64)
                         continue;
                     if ((!st->clampu && (t->w & (t->w - 1))) || (!st->clampv && (t->h & (t->h - 1))))
                         continue;   /* (the filter only runs with power-of-two repeat or clamp) */
+                    /* (not while it changes: the karts' pictures, new every other frame, had
+                       their filter begun and thrown away, 1.5 ms of each frame of the start) */
+                    const int kart = k == 2 && t->w == 64 && t->h == 64;   /* (or a cutout as big) */
+                    if (sFrameNo - t->upf < (kart ? 30 : PF_SETTLE))
+                        continue;
                     if (!pf_job_start(t, axes, st->clampu | (st->clampv << 1)))
                         t->pfnever = 1;
                     else
@@ -3073,6 +3163,8 @@ typedef struct {
     float x0, y0, x1, y1;        /* bounding box, 640x480 */
     int ge;                      /* the engine's piece number, -1 = the cores; (before adding: 0 = the engine) */
     GeArgs a;
+    HudPiece *pc;                /* (-paineis) as a piece of a panel, NULL: it cannot be */
+    int panel;                   /* the panel it went to, -1: none */
 } HudItem;
 static HudItem sHudItems[HUD_MAX];
 static uint8_t sTrSkip[BUCKET_VERTS / 3];
@@ -3297,15 +3389,180 @@ static int hud_quad(const dc_fast_t *v, const TrSort *e, const RState *st, GeArg
     return -1;
 }
 
+/* ---- the HUD's panels ----
+   A race's HUD is some 30 small pieces, most of them the same from frame to frame (portraits,
+   ranks, LAP, the map), and the cores drew them all again with the exact filter in every frame.
+   They are joined here into a few panels, kept ready (video_miyoo.c, hud_panel_miyoo.c): a
+   recorded race at D.K.'s Jungle Parkway has 20% fewer frames over 16.7 ms (without any HUD: 34%). */
+#define PANEL_MAX_ITEMS 96
+static HudPiece sPieces[PANEL_MAX_ITEMS];
+
+/* any two textured triangles of one colour (the map's turned markers, a piece partly off the
+   screen): 1 = into p */
+static int hud_tri_piece(const dc_fast_t *v, const TrSort *e, const RState *st, HudPiece *p) {
+    const struct SwTex *tx = st->tex ? &sTexRd[st->tex] : NULL;
+    if (st->fog || st->blend_src != GFX_BLENDF_SRCALPHA || st->blend_dst != GFX_BLENDF_INVSRCALPHA || !tx || !tx->px)
+        return 0;
+    memset(p, 0, sizeof *p);
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    for (int i = 0; i < 6; i++) {
+        const float x = v[i].vert.x, y = v[i].vert.y;
+        if (v[i].color.packed != v[0].color.packed || ((v[i].pad0.vertindex ^ v[0].pad0.vertindex) & 0x00FFFFFFu))
+            return 0;
+        /* (a turned piece's corners differ in the last digits of z) */
+        if (!(fabsf(x) < 4096.0f) || !(fabsf(y) < 4096.0f) || !(fabsf(v[i].vert.z - v[0].vert.z) < 0.001f) ||
+            !(fabsf(v[i].texture.u) < 64.0f) || !(fabsf(v[i].texture.v) < 64.0f))
+            return 0;
+        p->q[i][0] = x; p->q[i][1] = y;
+        p->q[i][2] = v[i].texture.u * tx->w; p->q[i][3] = v[i].texture.v * tx->h;
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+    }
+    if (!hud_front(e, v, x0, y0, x1, y1))
+        return 0;
+    p->tri = 1;
+    p->x0 = ifloor(x0); p->y0 = ifloor(y0); p->x1 = ceil_i(x1); p->y1 = ceil_i(y1);
+    GeArgs *a = &p->a;
+    a->px = tx->px; a->tw = tx->w; a->th = tx->h; a->gen = tx->gen;
+    a->wu = st->clampu ? PORT_GE_CLAMP : (st->mirru ? PORT_GE_MIRROR : PORT_GE_REPEAT);
+    a->wv = st->clampv ? PORT_GE_CLAMP : (st->mirrv ? PORT_GE_MIRROR : PORT_GE_REPEAT);
+    a->c0 = a->c1 = v[0].color.packed;
+    a->o0 = a->o1 = v[0].pad0.vertindex & 0x00FFFFFFu;
+    a->mode = st->texenv == GFX_TEXENV_DECAL ? PORT_GE_DECAL : st->texenv == GFX_TEXENV_REPLACE ? PORT_GE_TEX
+            : st->texenv == GFX_TEXENV_MODULATE ? PORT_GE_MOD : PORT_GE_MODA;
+    return 1;
+}
+
+static int box_hit(const int *a, const int *b) {
+    return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+}
+static int box_fits(const int *b) {
+    return ((b[2] - b[0] + 2 + 3) & ~3) * (b[3] - b[1] + 2) <= HUD_PANEL_PIXELS;
+}
+
+/* the frame's m pieces of 2D: which panel each one goes to (HudItem.panel) */
+static void hud_panels(int m) {
+    static struct { int box[4], n, ok; } grp[PANEL_MAX_ITEMS];
+    static int of[PANEL_MAX_ITEMS];
+    int ng = 0;
+    for (int k = 0; k < m; k++) {
+        of[k] = -1;
+        const HudPiece *p = sHudItems[k].pc;
+        if (!p)
+            continue;
+        int *b = grp[ng].box;
+        /* (rectangles on a grid of 8 pixels: a marker that moves does not change the panel's size) */
+        b[0] = p->x0 < 0 ? 0 : p->x0 & ~7; b[1] = p->y0 < 0 ? 0 : p->y0 & ~7;
+        b[2] = p->x1 > 640 ? 640 : (p->x1 + 7) & ~7; b[3] = p->y1 > 480 ? 480 : (p->y1 + 7) & ~7;
+        if (b[2] <= b[0] || b[3] <= b[1] || !box_fits(b))
+            continue;   /* (the fade when Lakitu brings a kart back, over the whole screen: not a part of the HUD) */
+        grp[ng].n = 1;
+        grp[ng].ok = 1;
+        of[k] = ng++;
+    }
+    /* pieces that overlap must share a panel (their order); then neighbours, while the empty
+       space it adds is cheap (one call into the engine costs the time of ~8000 pixels) */
+    for (int pass = 0; pass < 2; pass++)
+        for (int again = 1; again;) {
+            again = 0;
+            for (int i = 0; i < ng; i++)
+                for (int j = i + 1; j < ng && grp[i].n; j++) {
+                    if (!grp[j].n)
+                        continue;
+                    int *a = grp[i].box, *b = grp[j].box;
+                    const int u[4] = { a[0] < b[0] ? a[0] : b[0], a[1] < b[1] ? a[1] : b[1],
+                                       a[2] > b[2] ? a[2] : b[2], a[3] > b[3] ? a[3] : b[3] };
+                    if (pass == 0) {
+                        if (!box_hit(a, b))
+                            continue;
+                    } else {
+                        const int area = (u[2] - u[0]) * (u[3] - u[1]);
+                        if (area - (a[2] - a[0]) * (a[3] - a[1]) - (b[2] - b[0]) * (b[3] - b[1]) > 4000 || !box_fits(u) ||
+                            !box_fits(a) || !box_fits(b))
+                            continue;
+                    }
+                    memcpy(a, u, sizeof u);
+                    grp[i].n += grp[j].n;
+                    grp[j].n = 0;
+                    for (int k = 0; k < m; k++)
+                        if (of[k] == j)
+                            of[k] = i;
+                    again = 1;
+                }
+        }
+    for (int i = 0; i < ng; i++)
+        if (grp[i].n && (!box_fits(grp[i].box) || grp[i].n > HUD_PANEL_PIECES)) {
+            static int said;
+            if (said < 10) {
+                said++;
+                printf("paineis: %d pecas em %d,%d..%d,%d nao cabem num painel\n", grp[i].n, grp[i].box[0], grp[i].box[1],
+                       grp[i].box[2], grp[i].box[3]);
+            }
+            grp[i].ok = 0;
+        }
+    /* a piece alone and large: the engine takes it as it is, as before */
+    for (int k = 0; k < m; k++)
+        if (of[k] >= 0 && grp[of[k]].n == 1 && !sHudItems[k].pc->tri && sHudItems[k].a.dw * sHudItems[k].a.dh >= GE_MIN_AREA)
+            grp[of[k]].ok = 0;
+    /* the panels go over the finished picture: a later piece of the cores' over one of its
+       pieces, and it is the cores' as well (and then it may cover another) */
+    for (int again = 1; again;) {
+        again = 0;
+        for (int k = 0; k < m; k++) {
+            if (of[k] < 0 || !grp[of[k]].ok)
+                continue;
+            const HudItem *it = &sHudItems[k];
+            for (int j = k + 1; j < m; j++) {
+                const HudItem *g = &sHudItems[j];
+                if ((of[j] < 0 || !grp[of[j]].ok) && g->x0 < it->x1 && it->x0 < g->x1 && g->y0 < it->y1 && it->y0 < g->y1) {
+                    grp[of[k]].ok = 0;
+                    again = 1;
+                    break;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < ng; i++) {
+        if (!grp[i].n || !grp[i].ok)
+            continue;
+        const HudPiece *list[HUD_PANEL_PIECES];
+        int n = 0;
+        for (int k = 0; k < m; k++)
+            if (of[k] == i)
+                list[n++] = sHudItems[k].pc;
+        const int r = port_ge_panel_add(list, n, grp[i].box[0], grp[i].box[1], grp[i].box[2], grp[i].box[3]);
+        if (r < 0)
+            continue;   /* (the cores draw it: only a later panel could have covered it, and none overlaps it) */
+        stGePanels++;
+        for (int k = 0; k < m; k++)
+            if (of[k] == i)
+                sHudItems[k].panel = r;
+    }
+    /* the engine puts the panels first: a piece that goes under one is the cores' */
+    for (int k = 0; k < m; k++) {
+        HudItem *it = &sHudItems[k];
+        for (int j = k + 1; j < m && it->ge >= 0 && it->panel < 0; j++) {
+            const HudItem *g = &sHudItems[j];
+            if (g->panel >= 0 && g->x0 < it->x1 && it->x0 < g->x1 && g->y0 < it->y1 && it->y0 < g->y1)
+                it->ge = -1;
+        }
+    }
+}
+
 static void hud_ge_build(void) {
     memset(sTrSkip, 0, sTrSkipHi);
     sTrSkipHi = 0;
     sOccN = -1;
     sUlN = 0;
+    sUlNb = 0;   /* (a frame with no 2D at all kept the last menu's batches, and raster_2d drew that
+                    menu's triangles again up to their places: the title over the podium ceremony) */
     port_ge_overlay_begin();
     if (sNoGe || sCapF || port_opt_hudcpu || sTrHud >= sTrSortN || !port_ge_hud_ok())
         return;
     const Bucket *b = &sRenB[KIND_TR];
+    const int panels = gGamestate == 4 && sTrSortN - sTrHud <= 2 * PANEL_MAX_ITEMS && port_ge_panel_ok();
     int m = 0;
     uint32_t i = sTrHud;
     while (i < sTrSortN && m < HUD_MAX) {
@@ -3331,7 +3588,28 @@ static void hud_ge_build(void) {
             stGeWhy[0]++;
             hud_why_note(0, v, 1, &b->batch[e->batch].st);
         }
+        it->pc = NULL;
+        it->panel = -1;
+        if (panels && paired && m <= PANEL_MAX_ITEMS) {
+            HudPiece *p = &sPieces[m - 1];
+            if (it->ge >= 0) {
+                memset(p, 0, sizeof *p);
+                p->a = it->a;
+                p->a.layer = 0;
+                p->x0 = it->a.dx; p->y0 = it->a.dy;
+                p->x1 = it->a.dx + it->a.dw; p->y1 = it->a.dy + it->a.dh;
+                it->pc = p;
+            } else if (hud_tri_piece(v, e, &b->batch[e->batch].st, p)) {
+                it->pc = p;
+            }
+        }
         i += it->n;
+    }
+    if (panels && i >= sTrSortN && m <= PANEL_MAX_ITEMS) {
+        hud_panels(m);
+        for (int k = 0; k < m; k++)
+            if (sHudItems[k].panel >= 0)
+                sHudItems[k].ge = 0;
     }
     if (i < sTrSortN)   /* (more pieces than HUD_MAX: all by the cores, in the game's order) */
         for (int k = 0; k < m; k++)
@@ -3343,7 +3621,7 @@ static void hud_ge_build(void) {
        an engine piece under it then goes to the cores too (hud_order), as before the engine. */
     for (int k = 0; k < m; k++) {
         HudItem *it = &sHudItems[k];
-        if (it->ge >= 0 && it->a.dw * it->a.dh < GE_MIN_AREA) {
+        if (it->ge >= 0 && it->panel < 0 && it->a.dw * it->a.dh < GE_MIN_AREA) {
             it->ge = -1;
             stGeWhy[6]++;
         }
@@ -3368,6 +3646,10 @@ static void hud_ge_build(void) {
         const HudItem *it = &sHudItems[k];
         if (it->ge < 0)
             continue;
+        if (it->panel >= 0) {
+            lay[k] = 1;
+            continue;
+        }
         int ok = 1;
         for (int j = k + 1; j < m && ok; j++) {
             const HudItem *g = &sHudItems[j];
@@ -3381,10 +3663,10 @@ static void hud_ge_build(void) {
     {
         int us = 0;
         for (int k = 0; k < m; k++)
-            if (lay[k] == 1)
+            if (lay[k] == 1 && sHudItems[k].panel < 0)
                 us += 35 + sHudItems[k].a.dw * sHudItems[k].a.dh / 250;
         for (int k = 0; k < m && us > GE_BUDGET_US; k++)
-            if (lay[k] == 1) {
+            if (lay[k] == 1 && sHudItems[k].panel < 0) {
                 us -= 35 + sHudItems[k].a.dw * sHudItems[k].a.dh / 250;
                 lay[k] = 0;
                 sHudItems[k].ge = -1;
@@ -3441,6 +3723,10 @@ static void hud_ge_build(void) {
             it->ge = -1;
             continue;
         }
+        if (it->panel >= 0) {
+            it->ge = it->panel + 1;
+            continue;
+        }
         it->a.layer = lay[k] == 2 ? 1 + bat[k] : 0;
         const int r = port_ge_overlay_add(&it->a);
         if (r < 0) {
@@ -3489,6 +3775,7 @@ static void hud_ge_build(void) {
 }
 
 /* ---- the opaque and punch-through lists, nearest first ----
+   (Drawing both lists as one, nearest first, was tried: 0.2% fewer pixels, no time won.)
    Their result does not depend on the order (each pixel keeps the nearest surface: depth
    tested and written), so they are drawn from the nearest triangle to the farthest: what
    ends up hidden is then mostly found hidden before its texels are read (the early depth
@@ -3748,6 +4035,7 @@ static uint32_t sWorkerPixels, sWorkerTris;
 static double sWorkerMs;
 
 static void *worker_proc(void *arg) {
+    port_replay_profile(1);
     (void) arg;
     unsigned long mask = 2;   /* core 1 */
     syscall(SYS_sched_setaffinity, 0, sizeof(mask), &mask);
@@ -4015,10 +4303,68 @@ static void pipe_finish(int adapt) {
    D.K.'s Jungle Parkway's bridge the exact filter draws no pixels, the cost there is the one
    worked out in advance on the walls and road, so it gained nothing; elsewhere it showed the
    filter's cells. Without any filter the bridge ran at 57-60 fps against 48-57.) */
+/* (Steps of 32 pixels, rising twice as often, were tried: 1% wider on average, but 5% more slow
+   frames at D.K.'s Jungle Parkway and 40% more at Yoshi Valley.) */
 static const int kResW[4] = { 640, 576, 512, 448 }, kResH[4] = { 480, 432, 384, 336 };
 static int sResLevel, sResHold, sResDownHold;
 static double sResEma, sResLastT, sResLastPacing, sResWait;
+/* The CPU clock goes first (clock_miyoo.c): a frame gets smaller only with the clock at its top.
+   A race starts there -- its first seconds, all the karts together, are the heaviest -- and
+   every 3 s without a loaded moment at 640x480 the clock comes down 100 MHz, if none of those
+   frames would have been late at the lower one and at most 1% would have come close; needed
+   again right after coming down, it waits longer (up to 48 s) before the next try. The menus
+   and the ceremony (30 fps) stay at the lowest. (Recorded races, against a fixed 1200 MHz: no
+   late frame at D.K.'s Jungle Parkway, was 14, and frames 550 pixels wide on average, was 490;
+   Luigi Raceway spends 38% of a race under 1500 MHz.) */
+#define CLOCK_WIN 180
+static int sClkRace, sClkN, sClkBad, sClkNeed = CLOCK_WIN, sClkDown = 1 << 20;
+static void clock_window(void) {
+    sClkN = sClkBad = 0;
+}
+/* a frame that took too long: 1 = the clock went up */
+static int clock_up(void) {
+    const int was = port_clock_mhz;
+    clock_window();
+    if (was >= port_clock_hi)
+        return 0;
+    if (sClkDown < 2 * CLOCK_WIN)
+        sClkNeed = sClkNeed * 2 > 16 * CLOCK_WIN ? 16 * CLOCK_WIN : sClkNeed * 2;
+    port_clock_set(was + 100);
+    if (port_clock_mhz <= was)
+        return 0;
+    sResEma *= (double) was / port_clock_mhz;
+    return 1;
+}
+/* a race's frame of c ms, at sResLevel */
+static void clock_frame(double c, double fit, double late) {
+    if (sClkDown < 1 << 20)
+        sClkDown++;
+    if (sResLevel || port_clock_mhz <= port_clock_lo) {
+        clock_window();
+        return;
+    }
+    const double lower = c * port_clock_mhz / (port_clock_mhz - 100);
+    if (lower > fit)
+        sClkBad += lower > late ? sClkNeed : 1;
+    if (++sClkN < sClkNeed)
+        return;
+    if (sClkBad * 100 <= sClkN) {
+        const int was = port_clock_mhz;
+        port_clock_set(was - 100);
+        sResEma *= (double) was / port_clock_mhz;
+        sClkDown = 0;
+    }
+    clock_window();
+}
+
 static void resdin_pick(void) {
+    if ((gGamestate == 4) != sClkRace) {
+        sClkRace = gGamestate == 4;
+        sClkNeed = CLOCK_WIN;
+        sClkDown = 1 << 20;
+        clock_window();
+        port_clock_set(sClkRace ? port_clock_hi : port_clock_lo);
+    }
     if (!port_opt_resdin && sResLevel) {   /* (switched off while smaller: back to full size) */
         sResLevel = 0;
         port_render_w = kResW[0];
@@ -4027,7 +4373,8 @@ static void resdin_pick(void) {
     if (!port_opt_resdin || !port_video_scales() || sCapF || port_render_w > 640)
         return;
     /* only in the races: the menus, the title, the ceremony... always at full size (the Data
-       screen dropped to 512x384 for its many filtered 2D pieces) */
+       screen dropped to 512x384 for its many filtered 2D pieces; the ceremony, at 30 fps,
+       takes at most 29 ms a frame at 640x480) */
     if (gGamestate != 4) {
         if (sResLevel) {
             sResLevel = 0;
@@ -4058,7 +4405,10 @@ static void resdin_pick(void) {
     /* (at 30 fps -- the menus, 2-4 player races -- a frame has twice the time) */
     extern int force_30fps;
     const double budget = force_30fps ? 28.0 : 16.4, spike = force_30fps ? 33.0 : 20.0, up_fit = force_30fps ? 24.0 : 15.0;   /* (at 30 fps a step up waits for more room: frames over 1/30 s are felt) */
-    if (sResLevel < 3 && !sResDownHold && (sResEma > budget || c > spike)) {
+    clock_frame(c, up_fit, budget);
+    if (!sResDownHold && (sResEma > budget || c > spike) && clock_up()) {
+        sResDownHold = 2;
+    } else if (sResLevel < 3 && !sResDownHold && (sResEma > budget || c > spike)) {
         sResLevel++;
         sResDownHold = 4;
         sResHold = 30;

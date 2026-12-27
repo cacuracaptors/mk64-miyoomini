@@ -32,6 +32,8 @@
 #endif
 
 #include "port_miyoo.h"
+#include "ge_texel.h"
+#include "hud_panel.h"
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #else
@@ -224,6 +226,47 @@ static int hw_blit_q(MI_PHY src, int sw, int sh, MI_PHY dst, int dw, int dh, int
     return 0;
 }
 
+/* a small smooth picture enlarged as -resdin enlarges the smallest frames (448 to
+   640), turned and then mirrored: both must give the same picture */
+static int hw_mirror_scales(void) {
+    enum { SW = 56, SH = 14, DW = 80, DH = 20, BYTES = 8192 };
+    MI_PHY ps = 0, pd = 0;
+    void *vs = NULL, *vd = NULL;
+    static uint32_t turned[DW * DH];
+    int worst = 999;
+    if (mi.MmaAlloc(NULL, BYTES, &ps) || mi.MmaAlloc(NULL, BYTES, &pd) || mi.Mmap(ps, BYTES, &vs, TRUE) ||
+        mi.Mmap(pd, BYTES, &vd, TRUE))
+        goto out;
+    uint16_t *s = vs;
+    for (int y = 0; y < SH; y++)
+        for (int x = 0; x < SW; x++)
+            s[y * SW + x] = (uint16_t) ((x * 31 / (SW - 1)) << 11 | (y * 63 / (SH - 1)) << 5);
+    for (int t = 0; t < 2; t++) {
+        memset(vd, 0, BYTES);
+        mi.Flush(vs, BYTES);
+        mi.Flush(vd, BYTES);
+        if (hw_blit(ps, SW, SH, pd, DW, DH, t ? E_MI_GFX_ROTATE_0 : E_MI_GFX_ROTATE_180, t ? E_MI_GFX_MIRROR_BOTH : E_MI_GFX_MIRROR_NONE))
+            goto out;
+        mi.Flush(vd, BYTES);
+        if (!t)
+            memcpy(turned, vd, sizeof turned);
+    }
+    worst = 0;
+    for (int i = 0; i < DW * DH; i++)
+        for (int k = 0; k < 24; k += 8) {
+            const int d = abs((int) ((turned[i] >> k) & 255) - (int) ((((const uint32_t *) vd)[i] >> k) & 255));
+            if (d > worst)
+                worst = d;
+        }
+out:
+    if (vs) mi.Munmap(vs, BYTES);
+    if (vd) mi.Munmap(vd, BYTES);
+    if (ps) mi.MmaFree(ps);
+    if (pd) mi.MmaFree(pd);
+    printf("video: espelho ampliando: maior diferenca para o giro %d (ate 24 serve)\n", worst);
+    return worst <= 24;
+}
+
 /* test blit (scaled like the real one) into a scratch buffer: right orientation and
    colours (within the rounding of the expansion), or no hardware blit */
 static int hw_selftest(int w, int h) {
@@ -239,7 +282,9 @@ static int hw_selftest(int w, int h) {
     for (int i = 0; i < sw * sh; i++)
         src[i] = (uint16_t) (((i * 7) & 31) << 11 | ((i * 13) & 63) << 5 | ((i * 3 + 5) & 31));
     const int tries[2][2] = { { E_MI_GFX_ROTATE_180, E_MI_GFX_MIRROR_NONE }, { E_MI_GFX_ROTATE_0, E_MI_GFX_MIRROR_BOTH } };
-    for (int t = 0; t < 2 && !ok; t++) {
+    const int first = hw_mirror_scales();   /* the mirror first (the same picture as turned, 2.4 ms instead of 4) */
+    for (int n = 0; n < 2 && !ok; n++) {
+        const int t = n ^ first;
         memset(vd, 0, 4096);
         mi.Flush(vs, 4096);
         mi.Flush(vd, 4096);
@@ -331,6 +376,7 @@ typedef struct {
     int16_t dx, dy, dw, dh;    /* where on the 640x480 screen (as the game sees it) */
     uint8_t on;
     uint8_t layer;             /* 0 over the finished picture (flip thread), 1 + n: batch n under the cores' 2D */
+    uint8_t panel;             /* off is in the panels' memory (port_ge_panel_add) */
 } GeItem;
 typedef struct {
     GeItem it[GE_MAX];
@@ -384,6 +430,11 @@ static int ge_blit_f(MI_PHY src, int pw, int ph, const MI_GFX_Rect_t *sr, MI_PHY
     opt.eDstDfbBldOp = E_MI_GFX_DFB_BLD_INVSRCALPHA;
     opt.eMirror = E_MI_GFX_MIRROR_NONE;
     opt.eRotate = (MI_GFX_Rotate_e) rotate;
+    if (rotate == E_MI_GFX_ROTATE_180 && hw_mirror == E_MI_GFX_MIRROR_BOTH) {
+        /* the pieces mirrored both ways too, the same picture (ge_selftest tries it) */
+        opt.eRotate = E_MI_GFX_ROTATE_0;
+        opt.eMirror = E_MI_GFX_MIRROR_BOTH;
+    }
     opt.eDFBBlendFlag = E_MI_GFX_DFB_BLEND_ALPHACHANNEL;
     return mi_blit(&s, &srr, &d, &drr, &opt, fence) != 0;
 }
@@ -556,72 +607,11 @@ static void ge_init(void) {
     printf("video: 2D pelo MI_GFX desligado (sem memoria MMA: %u MB livres)\n", mma_free_mb());
 }
 
-static inline uint32_t mul255(uint32_t a, uint32_t b) {
-    const uint32_t x = a * b + 128;
-    return (x + (x >> 8)) >> 8;
-}
-
-/* one texel as the cores would blend it, premultiplied: c the vertex colour, o the offset */
-static inline uint32_t ge_texel(uint32_t t, int mode, uint32_t c, uint32_t o) {
-    uint32_t a = t >> 24, r = (t >> 16) & 255, g = (t >> 8) & 255, b = t & 255;
-    const uint32_t cr = (c >> 16) & 255, cg = (c >> 8) & 255, cb = c & 255, ca = c >> 24;
-    switch (mode) {
-        case PORT_GE_FILL:
-            r = cr; g = cg; b = cb; a = ca;
-            break;
-        case PORT_GE_MOD:
-        case PORT_GE_MODA:
-            r = mul255(r, cr);
-            g = mul255(g, cg);
-            b = mul255(b, cb);
-            if (mode == PORT_GE_MODA)
-                a = mul255(a, ca);
-            break;
-        case PORT_GE_DECAL:
-            r = mul255(cr, 255 - a) + mul255(r, a);
-            g = mul255(cg, 255 - a) + mul255(g, a);
-            b = mul255(cb, 255 - a) + mul255(b, a);
-            a = ca;
-            break;
-        default:
-            break;
-    }
-    if (o && mode != PORT_GE_FILL) {
-        r += (o >> 16) & 255;
-        g += (o >> 8) & 255;
-        b += o & 255;
-        if (r > 255) r = 255;
-        if (g > 255) g = 255;
-        if (b > 255) b = 255;
-    }
-    if (a != 255) {
-        r = mul255(r, a);
-        g = mul255(g, a);
-        b = mul255(b, a);
-    }
-    return a << 24 | r << 16 | g << 8 | b;
-}
-
-/* a texel coordinate outside the texture, as the cores read it */
-static inline int ge_wrap(int i, int n, int mode) {
-    if (i >= 0 && i < n)
-        return i;
-    if (mode == PORT_GE_CLAMP)
-        return i < 0 ? 0 : n - 1;
-    if (mode == PORT_GE_MIRROR) {
-        int k = i % (2 * n);
-        if (k < 0)
-            k += 2 * n;
-        return k < n ? k : 2 * n - 1 - k;
-    }
-    int k = i % n;
-    return k < 0 ? k + n : k;
-}
-
 int port_ge_hud_ok(void) {
     return hw_ok && ge_ok;
 }
 
+static uint32_t pn_frame;    /* (the panels, below: this frame's stamp) */
 void port_ge_overlay_begin(void) {
     ge_sec = cur_idx;
     GeOvl *o = &sGeOvl[ge_sec];
@@ -633,17 +623,8 @@ void port_ge_overlay_begin(void) {
     o->dmin = ~0u;
     o->dmax = 0;
     sGeStamp++;
-}
-
-/* the vertex colour at step k of n (the gradient's rows or columns, at their centres) */
-static inline uint32_t ge_lerp(uint32_t c0, uint32_t c1, int k, int n) {
-    if (c0 == c1 || n <= 1)
-        return c0;
-    const uint32_t f = (uint32_t) ((2 * k + 1) * 256 / (2 * n)), g = 256 - f;
-    uint32_t r = 0;
-    for (int s = 0; s < 32; s += 8)
-        r |= ((((c0 >> s) & 255) * g + ((c1 >> s) & 255) * f + 128) >> 8) << s;
-    return r;
+    pn_frame++;
+    hud_panel_frame();
 }
 
 /* (pieces partly off the screen stay on the cores: with the engine cutting them at the
@@ -792,9 +773,107 @@ int port_ge_overlay_add(const GeArgs *in) {
     it->dw = (int16_t) dw;
     it->dh = (int16_t) dh;
     it->on = 1;
+    it->panel = 0;
     it->layer = (uint8_t) in->layer;
     if (!it->layer)
         o->nover++;
+    return o->n++;
+}
+
+/* ---- the HUD's panels (hud_panel_miyoo.c) ----
+   The HUD's small pieces, joined into a few pictures made at the screen's size; each is kept
+   from frame to frame (in the part of its colour buffer, like the copies above) and only what
+   changed in it is made again. The engine puts each on the screen as one piece. */
+#define PANELS 8
+#define PANEL_BYTES (HUD_PANEL_PIXELS * 4)
+static MI_PHY pn_phys[3];
+static uint8_t *pn_virt[3];
+static int pn_ok;            /* 0 not tried yet, 1 there, -1 no memory */
+static HudPanel sPanels[3][PANELS];
+
+static int panels_init(void) {
+    if (pn_ok)
+        return pn_ok > 0;
+    pn_ok = -1;
+    int i;
+    for (i = 0; i < 3; i++) {
+        void *p = NULL;
+        if (mi.MmaAlloc(NULL, PANELS * PANEL_BYTES, &pn_phys[i])) {
+            pn_phys[i] = 0;
+            break;
+        }
+        if (mi.Mmap(pn_phys[i], PANELS * PANEL_BYTES, &p, TRUE)) {
+            mi.MmaFree(pn_phys[i]);
+            pn_phys[i] = 0;
+            break;
+        }
+        pn_virt[i] = p;
+    }
+    if (i == 3) {
+        pn_ok = 1;
+        printf("video: paineis do HUD: %u KB por quadro\n", (unsigned) (PANELS * PANEL_BYTES >> 10));
+        return 1;
+    }
+    while (i-- > 0) {
+        mi.Munmap(pn_virt[i], PANELS * PANEL_BYTES);
+        mi.MmaFree(pn_phys[i]);
+        pn_phys[i] = 0;
+    }
+    printf("video: sem memoria para os paineis do HUD\n");
+    return 0;
+}
+
+int port_ge_panel_ok(void) {
+    return hw_ok && ge_ok && panels_init();
+}
+
+/* the pieces p[0..n-1], in their order, as one picture of the screen's rectangle x0..x1, y0..y1;
+   the engine's piece number, or -1 (no room: the cores draw them) */
+int port_ge_panel_add(const HudPiece *const *p, int n, int x0, int y0, int x1, int y1) {
+    if (ge_sec < 0 || pn_ok <= 0)
+        return -1;
+    GeOvl *o = &sGeOvl[ge_sec];
+    const int w = x1 - x0, h = y1 - y0, pw = (w + 2 + 3) & ~3;
+    if (o->n >= GE_MAX || w < 1 || h < 1 || pw * (h + 2) > HUD_PANEL_PIXELS || n > HUD_PANEL_PIECES)
+        return -1;
+    HudPanel *set = sPanels[ge_sec], *q = NULL;
+    for (int i = 0; i < PANELS && !q; i++)
+        if (set[i].n && set[i].stamp != pn_frame && set[i].x0 == x0 && set[i].y0 == y0 && set[i].w == w && set[i].h == h)
+            q = &set[i];
+    if (!q) {   /* a new rectangle: the slot unused for longest */
+        for (int i = 0; i < PANELS; i++)
+            if (set[i].stamp != pn_frame && (!q || (int32_t) (set[i].stamp - q->stamp) < 0))
+                q = &set[i];
+        if (!q)
+            return -1;
+        q->n = 0;
+        q->x0 = x0; q->y0 = y0; q->w = w; q->h = h; q->pw = pw;
+    }
+    const uint32_t off = (uint32_t) (q - set) * PANEL_BYTES;
+    uint32_t *mem = (uint32_t *) (pn_virt[ge_sec] + off);
+    int r0, r1;
+    if (!hud_panel_update(q, mem, p, n, &r0, &r1)) {
+        q->n = 0;   /* (what it holds now is no longer known) */
+        q->stamp = pn_frame - 1000;
+        return -1;
+    }
+    q->stamp = pn_frame;
+    if (r1 > r0)
+        mi.Flush(mem + (size_t) r0 * pw, (MI_U32) ((r1 - r0) * pw * 4));
+    GeItem *it = &o->it[o->n];
+    memset(it, 0, sizeof *it);
+    it->off = off;
+    it->pw = (uint16_t) pw;
+    it->ph = (uint16_t) (h + 2);
+    it->sw = (uint16_t) w;
+    it->sh = (uint16_t) h;
+    it->dx = (int16_t) x0;
+    it->dy = (int16_t) y0;
+    it->dw = (int16_t) w;
+    it->dh = (int16_t) h;
+    it->on = 1;
+    it->panel = 1;
+    o->nover++;
     return o->n++;
 }
 
@@ -873,7 +952,7 @@ static int ge_draw(int sec, int back, MI_U16 *fq) {
             dr.s32Xpos = PANEL_W - it->dx - it->dw;
             dr.s32Ypos = PANEL_H - it->dy - it->dh;
         }
-        if (ge_blit(ge_phys[sec] + it->off, it->pw, it->ph, &sr, page, PANEL_W, PANEL_H, &dr, hw_rotate, &fence) == 0)
+        if (ge_blit((it->panel ? pn_phys[sec] : ge_phys[sec]) + it->off, it->pw, it->ph, &sr, page, PANEL_W, PANEL_H, &dr, E_MI_GFX_ROTATE_180, &fence) == 0)
             n++;
     }
     if (n)
@@ -913,6 +992,12 @@ int port_ge_under_ok(void) {
 void port_ge_underlay_run(uint16_t *color, int w, int h, int layer) {
 }
 void port_ge_overlay_cancel(int idx) {
+}
+int port_ge_panel_ok(void) {
+    return 0;
+}
+int port_ge_panel_add(const HudPiece *const *p, int n, int x0, int y0, int x1, int y1) {
+    return -1;
 }
 #endif
 
@@ -966,10 +1051,7 @@ static int hw_init(size_t bytes) {
     }
     hw_ok = 1;
     printf("video: copia para a tela pelo MI_GFX (%s)\n", hw_rotate == E_MI_GFX_ROTATE_180 ? "giro 180" : "espelho");
-    if (hw_rotate == E_MI_GFX_ROTATE_180 && hw_mirror == E_MI_GFX_MIRROR_NONE)
-        ge_init();
-    else
-        printf("video: 2D pelo MI_GFX desligado (a tela so sai espelhada, e espelho nao escala)\n");
+    ge_init();   /* (the 2D pieces are mirrored as well, see ge_blit_f) */
     return 1;
 #else
     (void) bytes;
@@ -1119,6 +1201,12 @@ static void *flip_proc(void *arg) {
                 fb_page = back;
                 const double tp = port_now_ms();
                 t_show += tp - t1;
+                if (port_replay_mode || port_opt_ceremony > 1) {   /* (its measurements) */
+                    static double prev;
+                    if (prev != 0)
+                        port_replay_shown((int) ((tp - prev) / 16.68 + 0.5), t1 - t0);
+                    prev = tp;
+                }
                 if (port_opt_perf) {   /* how many refreshes the frame before stayed on screen */
                     if (p_prev != 0) {
                         const int r = (int) ((tp - p_prev) / 16.68 + 0.5);
@@ -1437,6 +1525,9 @@ void port_video_shutdown(void) {
             for (int i = 0; i < 3; i++)
                 if (ge_phys[i])
                     mi.MmaFree(ge_phys[i]);
+            for (int i = 0; i < 3; i++)
+                if (pn_ok > 0 && pn_phys[i])
+                    mi.MmaFree(pn_phys[i]);
         }
         mi.GfxClose();
     }
@@ -1449,12 +1540,52 @@ void port_video_shutdown(void) {
 }
 
 /* the last frame shown, for the Game Switcher's picture (savestate_miyoo.c) */
+/* the last frame shown, with the engine's 2D (the HUD) that is only on the screen itself blended
+   in: for the Game Switcher's picture and the comparison pictures */
 int port_video_last_frame(const uint16_t **px, int *w, int *h) {
     if (last_idx < 0)
         return 0;
     *px = cbuf[last_idx];
     *w = last_w;
     *h = last_h;
+#ifdef HAVE_MI_GFX
+    const GeOvl *o = &sGeOvl[last_idx];
+    uint16_t *out;
+    if (!hw_ok || !ge_ok || !o->nover || !(out = malloc((size_t) last_w * last_h * 2)))
+        return 1;
+    memcpy(out, cbuf[last_idx], (size_t) last_w * last_h * 2);
+    for (int i = 0; i < o->n; i++) {
+        const GeItem *it = &o->it[i];
+        if (!it->on || it->layer || it->dw < 1 || it->dh < 1)
+            continue;
+        const uint32_t *src = (const uint32_t *) ((it->panel ? pn_virt[last_idx] : ge_virt[last_idx]) + it->off);
+        for (int y = it->dy * last_h / 480; y < last_h && y * 480 < (it->dy + it->dh) * last_h; y++) {
+            /* (the pixel's centre in the piece's own rows, 1/256: the border row is row 0) */
+            const int v = (int) (((2 * y + 1) * 240.0f / last_h - it->dy) * it->sh / it->dh * 256.0f) + 128;
+            if (y < 0 || v < 0 || v >= (it->sh + 1) * 256)
+                continue;
+            const uint32_t *r0 = src + (size_t) (v >> 8) * it->pw, *r1 = r0 + it->pw;
+            for (int x = it->dx * last_w / 640; x < last_w && x * 640 < (it->dx + it->dw) * last_w; x++) {
+                const int u = (int) (((2 * x + 1) * 320.0f / last_w - it->dx) * it->sw / it->dw * 256.0f) + 128;
+                if (x < 0 || u < 0 || u >= (it->sw + 1) * 256)
+                    continue;
+                const uint32_t *a = r0 + (u >> 8), *b = r1 + (u >> 8);
+                const uint32_t s = lerp_px(lerp_px(a[0], a[1], u & 255), lerp_px(b[0], b[1], u & 255), v & 255);
+                const uint32_t d = out[y * last_w + x], ia = 255 - (s >> 24);
+                uint32_t r = ((s >> 16) & 255) + mul255((d >> 11) * 255 / 31, ia), g = ((s >> 8) & 255) + mul255(((d >> 5) & 63) * 255 / 63, ia),
+                         bl = (s & 255) + mul255((d & 31) * 255 / 31, ia);
+                if (r > 255) r = 255;
+                if (g > 255) g = 255;
+                if (bl > 255) bl = 255;
+                out[y * last_w + x] = (uint16_t) ((r >> 3) << 11 | (g >> 2) << 5 | bl >> 3);
+            }
+        }
+    }
+    static uint16_t *kept;
+    free(kept);
+    kept = out;
+    *px = out;
+#endif
     return 1;
 }
 

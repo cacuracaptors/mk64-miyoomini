@@ -24,7 +24,6 @@ extern int port_opt_nogfx;   /* -semgfx: frame copy by the CPU instead of the 2D
 extern int port_opt_parallel; /* on unless -semparalelo: core 1 draws a frame while the game prepares the next (shown 1 frame later) */
 extern int port_opt_mute;     /* -mudo: no sound */
 extern int port_opt_exact;    /* -exato: no shortcuts that change the picture slightly */
-extern int port_opt_nohud;    /* -semhud: (measurement) races without the HUD */
 extern int port_opt_hudcpu;
 void port_audio_set_extra(int frames);   /* audio_miyoo.c: game frames of sound kept in reserve beyond the usual 3 */   /* -hudcpu: the 2D drawn by the cores, not by the 2D engine */
 extern int gfx_sw_presents;   /* port/gfx_sw.c: with -paralelo it shows the frames itself */
@@ -64,6 +63,7 @@ int port_ge_overlay_add(const GeArgs *a);   /* index, or -1: no room */
 int port_ge_under_ok(void);   /* the engine can draw into the cores' colour buffer (tested) */
 void port_ge_underlay_run(uint16_t *color, int w, int h, int layer);   /* layer: 1 + the batch */
 void port_ge_overlay_cancel(int idx);
+void port_frame_png(const char *path);   /* savestate_miyoo.c: the last frame shown, as a PNG */
 extern int port_opt_resdin;          /* -resdin: dynamic resolution */
 
 /* src/main.c (TARGET_MIYOO) */
@@ -84,6 +84,24 @@ int port_video_set_vsync_clock(void (*fn)(void), void (*fallback)(void));   /* 1
 uint16_t port_fb_pixel565(int x, int y);   /* last presented frame, N64 320x240 coords */
 int port_video_last_frame(const uint16_t **px, int *w, int *h);   /* the last frame shown (0: none yet) */
 
+/* port/clock_miyoo.c: the CPU clock */
+extern int port_opt_clock;           /* -clock=N */
+extern int port_clock_lo, port_clock_hi, port_clock_mhz;
+extern unsigned port_clock_changes;
+void port_clock_init(void);
+void port_clock_set(int mhz);
+void port_clock_done(void);
+
+/* port/replay_miyoo.c: a race recorded and played back, for measurements */
+extern int port_opt_ceremony;        /* -cerimonia[=N] */
+extern int port_replay_mode;
+int port_replay_arg(const char *arg);
+void port_replay_init(void);
+void port_replay_shown(int refreshes, double copy_ms);
+int port_replay_over(void);
+void port_replay_profile(int core);   /* -perfil=FILE */
+void port_replay_close(void);
+
 /* port/input_miyoo.c */
 void port_input_init(void);
 void port_input_poll(void);
@@ -95,6 +113,7 @@ typedef struct {
     int pfn, upn, res;
 } SwFrameStats;
 void gfx_sw_frame_stats(SwFrameStats *out);
+void port_replay_frame(double work, int w, const SwFrameStats *fs);   /* replay_miyoo.c */
 extern double port_audio_total_ms;   /* all the time spent mixing the sound (src/main.c) */
 
 /* battery_miyoo.c: OnionOS's low battery warning and shutdown, done by the game */

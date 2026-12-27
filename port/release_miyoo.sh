@@ -92,6 +92,7 @@ export HOME="$FullGamePath"
 #   -filtro   the N64's texture filter itself, computed as it draws (slower)
 #   -hudcpu   the HUD and the menus drawn by the CPU cores as before (without it: by the
 #             chip's 2D engine, at 640x480 and smoothed, which frees the cores)
+#   -clock=N  keep the CPU at N MHz, 1200 to 1500 (without it: automatic, between the two)
 #   -mudo     no sound
 #   -perf     timing lines in log.txt every 2 s
 Arguments="-hires -60fps -resdin -filtroleve"

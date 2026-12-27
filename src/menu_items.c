@@ -4601,6 +4601,13 @@ void func_8009CA2C(void) {
     }
 }
 
+/* A player's own screen (0-3) only fades when Lakitu brings the kart back (func_8009E088 /
+   func_8009E020, src/effects.c). The game counted 10 and 20 frames at 30 fps: at 60 fps the
+   picture was dark in half the time, well before the kart (moved on the 60 Hz clock) was
+   back over the course. Counted at 30 Hz, like the other effects (see gRun30hz). */
+extern s16 gRun30hz;
+#define FADE_STEP(who) ((who) >= 4 || gRun30hz)
+
 void func_8009CA6C(s32 arg0) {
     s32 var_a1;
 
@@ -4673,7 +4680,7 @@ void func_8009CBE4(s32 arg0, s32 arg1, s32 arg2) {
     gDisplayListHead = draw_box(gDisplayListHead, x - (w / 2), y - (h / 2), (w / 2) + x, (h / 2) + y, color->red,
                                 color->green, color->blue, 0xFF - (D_8018E7D0[arg0] * 0xFF / D_8018E7B8[arg0]));
 
-    if ((arg1 == 0) && (D_8018E7D0[arg0] += 1, (D_8018E7D0[arg0] >= D_8018E7B8[arg0]))) {
+    if ((arg1 == 0) && FADE_STEP(arg0) && (D_8018E7D0[arg0] += 1, (D_8018E7D0[arg0] >= D_8018E7B8[arg0]))) {
         if (gGamestate == RACING) {
             D_8018E7AC[arg0] = 6;
             return;
@@ -5071,7 +5078,7 @@ void func_8009D77C(s32 arg0, s32 arg1, s32 arg2) {
         var_t3 + temp_v1, var_t4 + temp_t8,
         temp_v0_2->red, temp_v0_2->green, temp_v0_2->blue, var_t2);
 
-    if (arg1 == 0) {
+    if ((arg1 == 0) && FADE_STEP(arg0)) {
         D_8018E7D0[arg0]++;
         if ((D_8018E7B8[arg0] + 1) < D_8018E7D0[arg0]) {
             func_8009CE64(arg0);
@@ -5113,7 +5120,9 @@ void func_8009D998(s32 arg0) {
     }
     temp_v0 = var_t2 / 2;
     temp_v1 = var_t3 / 2;
-    draw_box(gDisplayListHead,
+    /* (the list's new end was thrown away, so this black, which hides the move back to the
+       course between the two fades, was never drawn) */
+    gDisplayListHead = draw_box(gDisplayListHead,
             var_t0 - temp_v0, var_t1 - temp_v1,
             var_t0 + temp_v0, var_t1 + temp_v1,
             0, 0, 0, 0x000000FF);

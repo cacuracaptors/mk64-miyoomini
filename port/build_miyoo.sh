@@ -50,6 +50,7 @@ if [ "$1" = "clean" ] || { [ -d build ] && [ ! -f build/.compilador ]; }; then
 fi
 mkdir -p build && echo "$CROSS" > build/.compilador
 
+# (o desenho, port/gfx_sw.c, com o GCC 14: testado, imagem igual e 50% mais quadros lentos)
 make -f Makefile.miyoo -j4 CROSS="$CROSS" || {
     echo; echo "=== A COMPILACAO FALHOU (veja as primeiras linhas com 'error') ==="; exit 1; }
 
